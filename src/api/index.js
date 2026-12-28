@@ -7,6 +7,37 @@ const api = axios.create({
   headers: { 'Content-Type': 'application/json' },
 });
 
+// Lightweight in-memory TTL cache + in-flight request deduplication
+const _respCache = new Map();
+const _inFlight = new Map();
+
+const cachedGet = (url, params, ttlMs = 120000) => {
+  const key = `${url}?${JSON.stringify(params || {})}`;
+  const hit = _respCache.get(key);
+  if (hit && Date.now() < hit.exp) {
+    return Promise.resolve(hit.val);
+  }
+  if (_inFlight.has(key)) {
+    return _inFlight.get(key);
+  }
+  const req = api.get(url, { params }).then((res) => {
+    _respCache.set(key, { exp: Date.now() + ttlMs, val: res });
+    _inFlight.delete(key);
+    return res;
+  }).catch((err) => {
+    _inFlight.delete(key);
+    throw err;
+  });
+  _inFlight.set(key, req);
+  return req;
+};
+
+const invalidateCache = (prefix) => {
+  for (const k of _respCache.keys()) {
+    if (k.startsWith(prefix)) _respCache.delete(k);
+  }
+};
+
 // Request interceptor — attach JWT token
 api.interceptors.request.use((config) => {
   const token = localStorage.getItem('pk_token');
@@ -59,20 +90,20 @@ export const userAPI = {
 
 // ─── Properties ───
 export const propertyAPI = {
-  list: (params) => api.get('/properties', { params }),
+  list: (params) => cachedGet('/properties', params, 60000),
   getBySlug: (slug) => api.get(`/properties/${slug}`),
-  create: (data) => api.post('/properties', data),
-  update: (id, data) => api.put(`/properties/${id}`, data),
-  delete: (id) => api.delete(`/properties/${id}`),
-  nearby: (params) => api.get('/properties/nearby', { params }),
-  locations: (params) => api.get('/properties/locations', { params }),
-  mapPins: (params) => api.get('/properties/map-pins', { params }),
-  recommendations: (params) => api.get('/properties/recommendations', { params }),
+  create: (data) => api.post('/properties', data).then((r) => { invalidateCache('/properties'); return r; }),
+  update: (id, data) => api.put(`/properties/${id}`, data).then((r) => { invalidateCache('/properties'); return r; }),
+  delete: (id) => api.delete(`/properties/${id}`).then((r) => { invalidateCache('/properties'); return r; }),
+  nearby: (params) => cachedGet('/properties/nearby', params, 90000),
+  locations: (params) => cachedGet('/properties/locations', params, 300000),
+  mapPins: (params) => cachedGet('/properties/map-pins', params, 90000),
+  recommendations: (params) => cachedGet('/properties/recommendations', params, 120000),
   myListings: (params) => api.get('/properties/my-listings', { params }),
   myListingsStats: () => api.get('/properties/my-listings/stats'),
   getViewers: (id, params) => api.get(`/properties/${id}/viewers`, { params }),
-  topViewed: (params) => api.get('/properties/top-viewed', { params }),
-  toggleStatus: (id) => api.put(`/properties/${id}/toggle-status`),
+  topViewed: (params) => cachedGet('/properties/top-viewed', params, 120000),
+  toggleStatus: (id) => api.put(`/properties/${id}/toggle-status`).then((r) => { invalidateCache('/properties'); return r; }),
 };
 
 // ─── Distressed property claims ───
@@ -92,19 +123,19 @@ export const editRequestAPI = {
 
 // ─── Property Types ───
 export const propertyTypeAPI = {
-  list: () => api.get('/property-types'),
+  list: () => cachedGet('/property-types', undefined, 300000),
 };
 
 // ─── Amenities ───
 export const amenityAPI = {
-  list: (category) => api.get('/amenities', { params: { category } }),
+  list: (category) => cachedGet('/amenities', { category }, 300000),
 };
 
 // ─── Favorites ───
 export const favoriteAPI = {
   list: (params) => api.get('/favorites', { params }),
-  add: (propertyId) => api.post(`/favorites/${propertyId}`),
-  remove: (propertyId) => api.delete(`/favorites/${propertyId}`),
+  add: (propertyId) => api.post(`/favorites/${propertyId}`).then((r) => { invalidateCache('/properties'); return r; }),
+  remove: (propertyId) => api.delete(`/favorites/${propertyId}`).then((r) => { invalidateCache('/properties'); return r; }),
 };
 
 // ─── Inquiries ───
